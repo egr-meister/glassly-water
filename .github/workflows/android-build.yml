@@ -1,0 +1,137 @@
+name: Android Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 35 and Build Tools 35.0.0
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Align Expo dependency versions
+        run: npx expo install --fix
+
+      - name: Run Expo Doctor
+        run: npx expo-doctor || true
+
+      - name: Verify dependency versions
+        run: npx expo install --check || true
+
+      - name: Expo prebuild (Android)
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Decode release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.p12
+
+      - name: Write signing config
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cat > android/keystore.properties <<EOF
+          storeFile=release.p12
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          keyPassword=$ANDROID_KEY_PASSWORD
+          EOF
+
+      - name: Inject signing into Gradle
+        run: |
+          python3 - <<'PY'
+          import re, io, os
+          path = "android/app/build.gradle"
+          with io.open(path, "r", encoding="utf-8") as f:
+              g = f.read()
+
+          load_props = (
+              "def keystorePropertiesFile = rootProject.file(\"keystore.properties\")\n"
+              "def keystoreProperties = new Properties()\n"
+              "if (keystorePropertiesFile.exists()) {\n"
+              "    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))\n"
+              "}\n"
+          )
+          if "keystore.properties" not in g:
+              g = g.replace("android {", load_props + "\nandroid {", 1)
+
+          if "releaseSigning" not in g:
+              signing_block = (
+                  "    signingConfigs {\n"
+                  "        releaseSigning {\n"
+                  "            if (keystoreProperties['storeFile']) {\n"
+                  "                storeFile file(keystoreProperties['storeFile'])\n"
+                  "                storePassword keystoreProperties['storePassword']\n"
+                  "                keyAlias keystoreProperties['keyAlias']\n"
+                  "                keyPassword keystoreProperties['keyPassword']\n"
+                  "                storeType 'PKCS12'\n"
+                  "            }\n"
+                  "        }\n"
+                  "    }\n"
+              )
+              g = re.sub(r"(android\s*\{\n)", r"\1" + signing_block, g, count=1)
+
+          # Point release buildType at the release signing config.
+          g = g.replace(
+              "signingConfig signingConfigs.debug",
+              "signingConfig signingConfigs.releaseSigning"
+          )
+
+          with io.open(path, "w", encoding="utf-8") as f:
+              f.write(g)
+          print("Patched", path)
+          PY
+
+      - name: Build signed release APK
+        run: |
+          cd android
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Build signed release AAB
+        run: |
+          cd android
+          ./gradlew bundleRelease --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: glassly-water-release-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: warn
+
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: glassly-water-release-aab
+          path: android/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: warn
